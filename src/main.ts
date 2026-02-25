@@ -153,17 +153,17 @@ function renderDashboard(data: NetworkData) {
   // Daily activity table with continuous timeline (most recent first)
   const rawDailyData = data.rewards.daily_activity;
 
-  // Build a continuous 14-day timeline ending today.
+  // Build a continuous 14-day timeline ending today (UTC).
   // Missing days are treated as 0 to avoid "n/a" artifacts.
-  const today = new Date();
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const dateMap = new Map(rawDailyData.map(d => [d.date, d.pft]));
   const continuousData: Array<{ date: string; pft: number }> = [];
+  const DAY_MS = 86_400_000;
 
-  // Build data with most recent first (i=0 is today, i=13 is 13 days ago)
+  // Build data with most recent first (i=0 is today UTC, i=13 is 13 days ago)
   for (let i = 0; i <= 13; i++) {
-    const date = new Date(today);
-    date.setDate(date.getDate() - i);
-    const dateStr = date.toISOString().split('T')[0];
+    const dateStr = new Date(todayUtc - i * DAY_MS).toISOString().split('T')[0];
     continuousData.push({
       date: dateStr,
       pft: dateMap.get(dateStr) ?? 0,

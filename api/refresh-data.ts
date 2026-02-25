@@ -1093,7 +1093,11 @@ function fillDailyActivityGaps(rows: DailyActivity[]): DailyActivity[] {
   const sorted = rows.slice().sort((a, b) => a.date.localeCompare(b.date));
   const byDate = new Map(sorted.map((row) => [row.date, row]));
   const start = new Date(`${sorted[0].date}T00:00:00.000Z`).getTime();
-  const end = new Date(`${sorted[sorted.length - 1].date}T00:00:00.000Z`).getTime();
+  // Always extend through today UTC so the frontend never has missing trailing days
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const lastDataDate = new Date(`${sorted[sorted.length - 1].date}T00:00:00.000Z`).getTime();
+  const end = Math.max(lastDataDate, todayUtc);
   const filled: DailyActivity[] = [];
 
   for (let ts = start; ts <= end; ts += DAY_MS) {
@@ -1340,14 +1344,15 @@ async function collectDevContributionFeed(): Promise<{
   };
 }
 
-async function fetchHistoricalDailyActivity(): Promise<DailyActivity[]> {
+async function fetchHistoricalDailyActivity(): Promise<DailyActivity[] | null> {
   try {
     const historyUrl = new URL(NETWORK_DATA_URL);
     historyUrl.searchParams.set('history_ts', Date.now().toString());
 
     const response = await fetch(historyUrl.toString(), { cache: 'no-store' });
     if (!response.ok) {
-      return [];
+      console.warn(`Historical daily activity fetch returned ${response.status}`);
+      return null;
     }
 
     const payload = (await response.json()) as { rewards?: { daily_activity?: unknown } };
@@ -1355,18 +1360,19 @@ async function fetchHistoricalDailyActivity(): Promise<DailyActivity[]> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`Failed to fetch historical daily activity: ${message}`);
-    return [];
+    return null;
   }
 }
 
-async function fetchHistoricalNonTaskDailyActivity(): Promise<DailyActivity[]> {
+async function fetchHistoricalNonTaskDailyActivity(): Promise<DailyActivity[] | null> {
   try {
     const historyUrl = new URL(NETWORK_DATA_URL);
     historyUrl.searchParams.set('history_ts', Date.now().toString());
 
     const response = await fetch(historyUrl.toString(), { cache: 'no-store' });
     if (!response.ok) {
-      return [];
+      console.warn(`Historical non-task daily activity fetch returned ${response.status}`);
+      return null;
     }
 
     const payload = (await response.json()) as { non_task_distributions?: { daily_activity?: unknown } };
@@ -1374,7 +1380,7 @@ async function fetchHistoricalNonTaskDailyActivity(): Promise<DailyActivity[]> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`Failed to fetch historical non-task daily activity: ${message}`);
-    return [];
+    return null;
   }
 }
 
@@ -2293,11 +2299,19 @@ export default async function handler(request: VercelRequest, response: VercelRe
       rewardsInternal.reward_events
     );
     const historicalDailyActivity = await fetchHistoricalDailyActivity();
+    if (historicalDailyActivity === null) {
+      console.error('Aborting refresh: historical daily activity fetch failed — would discard accumulated history');
+      return response.status(200).json({ success: false, reason: 'historical_fetch_failed', elapsed_ms: Date.now() - startTime });
+    }
     const chainDailyActivity = mergeDailyActivityHistory(
       historicalDailyActivity,
       rewardsInternal.daily_activity
     );
     const historicalNonTaskDailyActivity = await fetchHistoricalNonTaskDailyActivity();
+    if (historicalNonTaskDailyActivity === null) {
+      console.error('Aborting refresh: historical non-task daily activity fetch failed — would discard accumulated history');
+      return response.status(200).json({ success: false, reason: 'historical_nontask_fetch_failed', elapsed_ms: Date.now() - startTime });
+    }
     const chainNonTaskDailyActivity = mergeDailyActivityHistory(
       historicalNonTaskDailyActivity,
       rewardsInternal.non_task_daily_activity
