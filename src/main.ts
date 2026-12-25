@@ -1,5 +1,6 @@
 import './style.css';
 import { fetchNetworkData, formatPFT, formatAddress } from './api';
+import { escapeHtml, safeGithubUrl } from './html';
 import type { NetworkData } from './api';
 
 // Polling interval in milliseconds (60 seconds)
@@ -118,20 +119,23 @@ function renderDashboard(data: NetworkData) {
   // Task lifecycle section hidden for now (see WOMBO-715)
 
   // Leaderboard - table-based layout with Balance + Earned
-  const leaderboardRows = data.rewards.leaderboard.slice(0, 10).map((entry, i) => `
-    <tr class="${i < 3 ? 'top-' + (i + 1) : ''}" data-address="${entry.address}">
+  const leaderboardRows = data.rewards.leaderboard.slice(0, 10).map((entry, i) => {
+    const address = escapeHtml(entry.address);
+    return `
+    <tr class="${i < 3 ? 'top-' + (i + 1) : ''}" data-address="${address}">
       <td class="rank-cell">#${i + 1}</td>
       <td class="address-cell">
-        <span class="address" data-full-address="${entry.address}">
-          ${formatAddress(entry.address)}
-          <span class="address-tooltip">${entry.address}</span>
+        <span class="address" data-full-address="${address}">
+          ${escapeHtml(formatAddress(entry.address))}
+          <span class="address-tooltip">${address}</span>
         </span>
-        <a href="https://explorer.testnet.postfiat.org/accounts/${entry.address}" target="_blank" rel="noopener noreferrer" class="explorer-link" title="View on XRPL Explorer">↗</a>
+        <a href="https://explorer.testnet.postfiat.org/accounts/${encodeURIComponent(entry.address)}" target="_blank" rel="noopener noreferrer" class="explorer-link" title="View on XRPL Explorer">↗</a>
       </td>
       <td class="balance-cell">${formatPFT(entry.balance)}</td>
       <td class="earned-cell">${formatPFT(entry.total_pft)}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   document.getElementById('leaderboard')!.innerHTML = `
     <h2>Leaderboard</h2>
@@ -207,20 +211,20 @@ function renderDashboard(data: NetworkData) {
       const eventTime = formatRelativeTime(entry.occurred_at);
       const typeLabel = entry.type === 'merged_pr' ? 'Merged PR' : 'Commit';
       const actorLogin = entry.actor_login || 'unknown';
-      const actorLabel = actorLogin === 'unknown' ? 'Unknown' : `@${formatAddress(actorLogin)}`;
-      const actorProfileUrl = actorLogin === 'unknown' ? null : `https://github.com/${actorLogin}`;
-      const repoLabel = entry.repo_full_name || 'Private Repository';
-      const eventTitle = entry.title || 'Commit activity update';
-      const eventLink = entry.url || null;
+      const actorLabel = actorLogin === 'unknown' ? 'Unknown' : escapeHtml(`@${formatAddress(actorLogin)}`);
+      const actorProfileUrl = actorLogin === 'unknown' ? null : `https://github.com/${encodeURIComponent(actorLogin)}`;
+      const repoLabel = escapeHtml(entry.repo_full_name || 'Private Repository');
+      const eventTitle = escapeHtml(entry.title || 'Commit activity update');
+      const eventLink = safeGithubUrl(entry.url);
       return `
-        <div class="dev-feed-row ${eventLink ? 'clickable' : ''}" data-full-address="${actorLogin}" data-event-url="${eventLink ?? ''}" role="${eventLink ? 'link' : 'group'}" tabindex="${eventLink ? 0 : -1}" aria-label="${eventLink ? `Open ${typeLabel}: ${eventTitle}` : `${typeLabel} event for ${actorLabel} (no artifact link)`}">
+        <div class="dev-feed-row ${eventLink ? 'clickable' : ''}" data-full-address="${escapeHtml(actorLogin)}" data-event-url="${eventLink ?? ''}" role="${eventLink ? 'link' : 'group'}" tabindex="${eventLink ? 0 : -1}" aria-label="${eventLink ? `Open ${typeLabel}: ${eventTitle}` : `${typeLabel} event for ${actorLabel} (no artifact link)`}">
           <div class="dev-feed-header">
             <div class="dev-feed-rank">#${index + 1}</div>
             ${actorProfileUrl
               ? `<a href="${actorProfileUrl}" target="_blank" rel="noopener noreferrer" class="dev-feed-author" title="Open GitHub profile">${actorLabel}</a>`
               : `<span class="dev-feed-author" title="Unknown author">${actorLabel}</span>`
             }
-            <span class="dev-feed-type ${entry.type}">${typeLabel}</span>
+            <span class="dev-feed-type ${entry.type === 'merged_pr' ? 'merged_pr' : 'commit'}">${typeLabel}</span>
             ${eventLink
               ? `<a href="${eventLink}" target="_blank" rel="noopener noreferrer" class="explorer-link" title="Open event">↗</a>`
               : `<span class="explorer-link disabled" title="No artifact link available">↗</span>`
@@ -230,7 +234,7 @@ function renderDashboard(data: NetworkData) {
           <div class="dev-feed-meta">
             <span>${repoLabel}</span>
             <span>${eventTime}</span>
-            ${entry.pr_number ? `<span>PR #${entry.pr_number}</span>` : ''}
+            ${entry.pr_number ? `<span>PR #${Number(entry.pr_number)}</span>` : ''}
           </div>
         </div>
       `;
@@ -546,7 +550,7 @@ function setupAddressSearch() {
           <div class="wallet-summary">
             <div class="wallet-summary-row wallet-address">
               <span class="wallet-label">Address</span>
-              <span class="wallet-value address-mono">${matchedAddress}</span>
+              <span class="wallet-value address-mono">${escapeHtml(matchedAddress)}</span>
             </div>
             <div class="wallet-summary-grid">
               <div class="wallet-summary-item">

@@ -35,7 +35,7 @@ Vercel Cron (1min) → Serverless Function → XRPL Query → Vercel Blob → Fr
 2. **Function connects** to XRPL via WebSocket
 3. **Fetches transactions** from reward wallet and memo wallet
 4. **Computes analytics**: leaderboard, totals, daily activity
-5. **Writes JSON** to Vercel Blob (public URL)
+5. **Writes JSON** to Vercel Blob (public URL). If the endpoint returned less history than last published, it keeps the last good data and responds 503 `history_truncated`
 6. **Frontend fetches** from Blob on load + periodic refresh
 
 ## Key Addresses
@@ -69,6 +69,7 @@ vercel dev       # Run with serverless functions locally
 | `BLOB_READ_WRITE_TOKEN` | Yes (production) | Vercel Blob storage access |
 | `PFT_TASKNODE_JWT` | Optional | Bearer token for authenticated `tasknode.postfiat.org/api/leaderboard` fetch (exact point matching) |
 | `OPENAI_API_KEY` (or `PFT_OPENAI_API_KEY`) | Optional | Enables LLM summaries for dev activity feed |
+| `PFT_ACCEPT_SHORT_HISTORY` | Optional | Set to `1` for one run to publish a scan with less history than the published data (after a testnet reset the guard did not recognise), then remove it |
 
 ## Common Tasks
 
