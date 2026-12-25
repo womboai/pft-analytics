@@ -6,7 +6,13 @@
  */
 
 import { put } from '@vercel/blob';
-import { Client, type AccountTxResponse, type TransactionMetadata } from 'xrpl';
+import {
+  Client,
+  RippledError,
+  TimeoutError,
+  type AccountTxResponse,
+  type TransactionMetadata,
+} from 'xrpl';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -32,6 +38,18 @@ const DEFAULT_NETWORK_DATA_URL =
 const NETWORK_DATA_URL = process.env.PFT_NETWORK_DATA_URL || DEFAULT_NETWORK_DATA_URL;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const ACCOUNT_TX_FETCH_LIMIT = 5000;
+// Wallets paged at the same time, and waits before retrying a dropped or rate-limited request
+const ACCOUNT_TX_CONCURRENCY = 8;
+const REQUEST_RETRY_DELAYS_MS = [500, 1000, 2000];
+
+// Truncated-history guard (see findHistoryLoss)
+const HISTORY_LOSS_TOLERANCE_TXS = 5;
+const HISTORY_LOSS_HOLD_MS = DAY_MS;
+const RESET_LEDGER_ROLLBACK = 1000;
+const RESET_MAX_LEDGER_AGE_SEC = 10 * 60;
+const ACCEPT_SHORT_HISTORY = process.env.PFT_ACCEPT_SHORT_HISTORY === '1';
 
 // TaskNode addresses
 // Primary reward wallets (distribute to many users)
@@ -315,6 +333,7 @@ interface NetworkAnalytics {
     memo_address: string;
     reward_txs_fetched: number;
     memo_txs_fetched: number;
+    tx_counts_by_wallet?: Record<string, number>;
     official_leaderboard_rows?: number;
     historical_daily_rows?: number;
     excluded_non_ptr_reward_txs?: number;
@@ -359,6 +378,8 @@ async function connectClientWithFallback(): Promise<{ client: Client; endpoint: 
   let lastError: unknown = null;
   for (const endpoint of candidates) {
     const candidate = new Client(endpoint);
+    // Without a listener, a socket-level error event would crash the function
+    candidate.on('error', (...details) => console.warn(`XRPL socket error (${endpoint}):`, ...details));
     try {
       await candidate.connect();
       return { client: candidate, endpoint };
@@ -1344,44 +1365,79 @@ async function collectDevContributionFeed(): Promise<{
   };
 }
 
-async function fetchHistoricalDailyActivity(): Promise<DailyActivity[] | null> {
+// Last published dashboard: source of accumulated daily history and of the counts
+// the truncated-history guard compares against. null means it could not be read.
+async function fetchPublishedAnalytics(): Promise<Partial<NetworkAnalytics> | null> {
   try {
     const historyUrl = new URL(NETWORK_DATA_URL);
     historyUrl.searchParams.set('history_ts', Date.now().toString());
 
     const response = await fetch(historyUrl.toString(), { cache: 'no-store' });
     if (!response.ok) {
-      console.warn(`Historical daily activity fetch returned ${response.status}`);
+      console.warn(`Published analytics fetch returned ${response.status}`);
       return null;
     }
 
-    const payload = (await response.json()) as { rewards?: { daily_activity?: unknown } };
-    return normalizeDailyActivity(payload?.rewards?.daily_activity);
+    return ((await response.json()) as Partial<NetworkAnalytics> | null) ?? {};
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.warn(`Failed to fetch historical daily activity: ${message}`);
+    console.warn(`Failed to fetch published analytics: ${message}`);
     return null;
   }
 }
 
-async function fetchHistoricalNonTaskDailyActivity(): Promise<DailyActivity[] | null> {
-  try {
-    const historyUrl = new URL(NETWORK_DATA_URL);
-    historyUrl.searchParams.set('history_ts', Date.now().toString());
+// A wallet's history only grows, up to the fetch limit, so fewer transactions than
+// last published means the endpoint does not hold full history (the live node keeps
+// only recent ledgers). Wallets missing from this scan are not compared one by one:
+// relays drop out normally as their funding ages out of the memo window.
+function findHistoryLoss(
+  published: Partial<NetworkAnalytics>,
+  counts: Record<string, number>
+): string[] {
+  const metadata = published.metadata;
+  if (!metadata) return [];
 
-    const response = await fetch(historyUrl.toString(), { cache: 'no-store' });
-    if (!response.ok) {
-      console.warn(`Historical non-task daily activity fetch returned ${response.status}`);
-      return null;
+  // Data published before tx_counts_by_wallet existed still has the memo count
+  const previousCounts = metadata.tx_counts_by_wallet ?? {
+    [MEMO_ADDRESS]: metadata.memo_txs_fetched ?? 0,
+  };
+  const losses: string[] = [];
+  for (const [address, previousCount] of Object.entries(previousCounts)) {
+    const count = counts[address];
+    if (count === undefined) continue;
+    const expected = Math.min(previousCount, ACCOUNT_TX_FETCH_LIMIT);
+    if (count < expected - HISTORY_LOSS_TOLERANCE_TXS || (count === 0 && expected > 0)) {
+      losses.push(`${address}: ${count} txs, had ${previousCount}`);
     }
-
-    const payload = (await response.json()) as { non_task_distributions?: { daily_activity?: unknown } };
-    return normalizeDailyActivity(payload?.non_task_distributions?.daily_activity);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(`Failed to fetch historical non-task daily activity: ${message}`);
-    return null;
   }
+
+  const rewardTxs = Object.entries(counts).reduce(
+    (sum, [address, count]) => (address === MEMO_ADDRESS ? sum : sum + count),
+    0
+  );
+  const previousRewardTxs = metadata.reward_txs_fetched ?? 0;
+  if (rewardTxs < previousRewardTxs / 2) {
+    losses.push(`reward wallets: ${rewardTxs} txs, had ${previousRewardTxs}`);
+  }
+  return losses;
+}
+
+// Shorter history is real after a testnet reset. Accept it when the network is live on
+// a much lower ledger, or when the configured endpoint (never a fallback) still reports
+// it after the last good data has been held for HISTORY_LOSS_HOLD_MS.
+function shortHistoryIsReal(
+  published: Partial<NetworkAnalytics>,
+  scan: { ledgerIndex: number; ledgerAgeSec: number | null; endpoint: string }
+): boolean {
+  if (ACCEPT_SHORT_HISTORY) return true;
+
+  const rolledBack =
+    (published.metadata?.ledger_index ?? 0) - scan.ledgerIndex > RESET_LEDGER_ROLLBACK;
+  const isCurrent = scan.ledgerAgeSec !== null && scan.ledgerAgeSec < RESET_MAX_LEDGER_AGE_SEC;
+  if (rolledBack && isCurrent) return true;
+
+  const heldMs = Date.now() - parseDateMs(published.metadata?.generated_at ?? '');
+  return scan.endpoint === RPC_WS_URL && heldMs >= HISTORY_LOSS_HOLD_MS;
 }
 
 async function fetchOfficialMonthlyRewards(): Promise<Map<string, number>> {
@@ -1428,29 +1484,83 @@ async function fetchOfficialMonthlyRewards(): Promise<Map<string, number>> {
   return result;
 }
 
+function isRippledError(error: unknown, codes: string[]): boolean {
+  if (!(error instanceof RippledError)) return false;
+  const code = (error.data as { error?: string } | undefined)?.error;
+  return code !== undefined && codes.includes(code);
+}
+
+// Rate limits and dropped sockets pass (xrpl.js reconnects by itself); other errors do not.
+// Timeouts are not retried: each one already took 20 of the 60 seconds available.
+function isTransientError(error: unknown): boolean {
+  if (error instanceof RippledError) return isRippledError(error, ['slowDown', 'tooBusy']);
+  return !(error instanceof TimeoutError);
+}
+
+async function withRetry<T>(send: () => Promise<T>): Promise<T> {
+  for (const delayMs of REQUEST_RETRY_DELAYS_MS) {
+    try {
+      return await send();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return send();
+}
+
+// Map with at most `limit` calls running, results in input order. The first failure
+// rejects and stops new calls from starting.
+async function mapWithLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await fn(items[index]);
+      } catch (error) {
+        next = items.length;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 // Fetch PFT balance (native currency on this XRPL fork)
 async function fetchAccountBalance(client: Client, address: string): Promise<number> {
   try {
-    const response = await client.request({
-      command: 'account_info',
-      account: address,
-      ledger_index: 'validated',
-    });
+    const response = await withRetry(() =>
+      client.request({
+        command: 'account_info',
+        account: address,
+        ledger_index: 'validated',
+      })
+    );
 
     // Balance is in drops (1 PFT = 1,000,000 drops)
     const balanceDrops = response.result.account_data.Balance;
     return parseInt(balanceDrops, 10) / 1_000_000;
-  } catch {
-    // Account not found or other error
-    return 0.0;
+  } catch (error) {
+    if (isRippledError(error, ['actNotFound'])) return 0.0;
+    // A zero here would silently shrink the published totals
+    throw error;
   }
 }
 
-// Fetch all transactions for an account
+// Fetch all transactions for an account, newest first. With stopBefore (ripple time),
+// stop once a page reaches older transactions: only for callers that ignore those.
 async function fetchAllAccountTx(
   client: Client,
   account: string,
-  maxTxs: number = 5000
+  maxTxs: number = ACCOUNT_TX_FETCH_LIMIT,
+  stopBefore: number = 0
 ): Promise<TxWrapper[]> {
   const allTxs: TxWrapper[] = [];
   let marker: unknown = undefined;
@@ -1473,7 +1583,10 @@ async function fetchAllAccountTx(
       request.marker = marker;
     }
 
-    const response = (await client.request(request)) as AccountTxResponse;
+    const response = (await withRetry(() => client.request(request)).catch((error) => {
+      const reason = error instanceof RippledError ? error.message : error?.name;
+      throw new Error(`account_tx failed for ${account}: ${reason}`, { cause: error });
+    })) as AccountTxResponse;
     const txs = response.result.transactions || [];
 
     if (txs.length === 0) {
@@ -1484,6 +1597,11 @@ async function fetchAllAccountTx(
     marker = response.result.marker;
 
     if (!marker) {
+      break;
+    }
+
+    const oldestDate = getTxData(txs[txs.length - 1] as TxWrapper)?.date;
+    if (oldestDate && oldestDate < stopBefore) {
       break;
     }
   }
@@ -1591,8 +1709,12 @@ async function discoverBehaviorRelayWallets(
 
   const matches: RelayBehaviorMatch[] = [];
 
-  for (const address of candidates) {
-    const txs = await fetchAllAccountTx(client, address, RELAY_BEHAVIOR_TX_FETCH_LIMIT);
+  const candidateTxs = await mapWithLimit(candidates, ACCOUNT_TX_CONCURRENCY, (address) =>
+    fetchAllAccountTx(client, address, RELAY_BEHAVIOR_TX_FETCH_LIMIT, cutoffRipple)
+  );
+
+  for (const [index, address] of candidates.entries()) {
+    const txs = candidateTxs[index];
     let ptrTxCount = 0;
     let totalPft = 0;
     let lastPtrRipple = 0;
@@ -2251,7 +2373,7 @@ export default async function handler(request: VercelRequest, response: VercelRe
     const secondsSinceClose = Math.floor(Date.now() / 1000) - ledgerCloseUnix;
 
     // Fetch memo transactions first (needed for relay discovery)
-    const memoTxs = await fetchAllAccountTx(client, MEMO_ADDRESS, 5000);
+    const memoTxs = await fetchAllAccountTx(client, MEMO_ADDRESS);
     
     // Dynamically discover relay wallets funded by memo address
     const fundingRelayWallets = await discoverRelayWallets(memoTxs);
@@ -2269,10 +2391,48 @@ export default async function handler(request: VercelRequest, response: VercelRe
     );
     
     // Fetch reward transactions from ALL reward addresses (primary + discovered relays)
-    const rewardTxArrays = await Promise.all(
-      allRewardAddresses.map((addr) => fetchAllAccountTx(client!, addr, 5000))
+    const rewardTxArrays = await mapWithLimit(allRewardAddresses, ACCOUNT_TX_CONCURRENCY, (addr) =>
+      fetchAllAccountTx(client!, addr)
     );
     const rewardTxs = rewardTxArrays.flat();
+
+    // Keep the last good data rather than publish a scan with missing history
+    const published = await fetchPublishedAnalytics();
+    if (published === null) {
+      console.error('Aborting refresh: published analytics fetch failed — would discard accumulated history');
+      return response.status(200).json({ success: false, reason: 'historical_fetch_failed', elapsed_ms: Date.now() - startTime });
+    }
+    const txCountsByWallet: Record<string, number> = { [MEMO_ADDRESS]: memoTxs.length };
+    allRewardAddresses.forEach((addr, idx) => {
+      txCountsByWallet[addr] = rewardTxArrays[idx].length;
+    });
+    const historyLosses = findHistoryLoss(published, txCountsByWallet);
+    if (historyLosses.length > 0) {
+      const accepted = shortHistoryIsReal(published, {
+        ledgerIndex,
+        ledgerAgeSec: closeTimeRipple ? secondsSinceClose : null,
+        endpoint: connectedEndpoint,
+      });
+      const detail = `${connectedEndpoint} returned less history than published (${historyLosses.join('; ')})`;
+      if (!accepted) {
+        console.error(`Aborting refresh, keeping last good data: ${detail}`);
+        return response.status(503).json({
+          success: false,
+          reason: 'history_truncated',
+          endpoint: connectedEndpoint,
+          losses: historyLosses,
+          last_good_at: published.metadata?.generated_at,
+          elapsed_ms: Date.now() - startTime,
+        });
+      }
+      console.warn(`Accepting shorter history as a network reset: ${detail}`);
+    } else {
+      // Keep the highest count seen, so small losses cannot add up unnoticed
+      const previousCounts = published.metadata?.tx_counts_by_wallet ?? {};
+      for (const addr of Object.keys(txCountsByWallet)) {
+        txCountsByWallet[addr] = Math.max(txCountsByWallet[addr], previousCounts[addr] ?? 0);
+      }
+    }
 
     if (process.env.DEBUG_WALLET_ANALYSIS === '1') {
       const debugTxs = await fetchAllAccountTx(client, DEBUG_WALLET, 5000);
@@ -2298,22 +2458,12 @@ export default async function handler(request: VercelRequest, response: VercelRe
       submissionsInternal.submission_events,
       rewardsInternal.reward_events
     );
-    const historicalDailyActivity = await fetchHistoricalDailyActivity();
-    if (historicalDailyActivity === null) {
-      console.error('Aborting refresh: historical daily activity fetch failed — would discard accumulated history');
-      return response.status(200).json({ success: false, reason: 'historical_fetch_failed', elapsed_ms: Date.now() - startTime });
-    }
     const chainDailyActivity = mergeDailyActivityHistory(
-      historicalDailyActivity,
+      normalizeDailyActivity(published.rewards?.daily_activity),
       rewardsInternal.daily_activity
     );
-    const historicalNonTaskDailyActivity = await fetchHistoricalNonTaskDailyActivity();
-    if (historicalNonTaskDailyActivity === null) {
-      console.error('Aborting refresh: historical non-task daily activity fetch failed — would discard accumulated history');
-      return response.status(200).json({ success: false, reason: 'historical_nontask_fetch_failed', elapsed_ms: Date.now() - startTime });
-    }
     const chainNonTaskDailyActivity = mergeDailyActivityHistory(
-      historicalNonTaskDailyActivity,
+      normalizeDailyActivity(published.non_task_distributions?.daily_activity),
       rewardsInternal.non_task_daily_activity
     );
     const nonTaskTotalPft = round(
@@ -2351,6 +2501,7 @@ export default async function handler(request: VercelRequest, response: VercelRe
         memo_address: MEMO_ADDRESS,
         reward_txs_fetched: rewardTxs.length,
         memo_txs_fetched: memoTxs.length,
+        tx_counts_by_wallet: txCountsByWallet,
         official_leaderboard_rows: officialMonthlyRewards.size,
         historical_daily_rows: chainDailyActivity.length,
         excluded_non_ptr_reward_txs: nonTaskTotalTxs,
