@@ -195,3 +195,15 @@ test('failures stored earlier with the LLM flag are summarised again', async () 
   github = null;
   assert.ok(allFromLlm(await refresh()));
 });
+
+test('a full backlog drains 20 events per run, then no more calls', async () => {
+  const words = 'with a title long enough that its one sentence summary is about eighteen words in all, as asked';
+  github = { commits: range(45).map((n) => commit(n, `change ${n} ${words}`)), pulls: [] };
+  const sent = [];
+  for (let run = 0; run < 5; run++) {
+    await refresh();
+    sent.push(calls.map((c) => c.titles.length));
+  }
+  assert.deepEqual(sent, [[20], [20], [5], [], []]);
+  assert.ok(allFromLlm(published.dev_activity.events));
+});

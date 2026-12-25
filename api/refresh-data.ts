@@ -703,7 +703,8 @@ async function openaiSummarizeBatch(events: DevContributionEvent[]): Promise<Rec
           body: JSON.stringify({
             model: formatSafeModelName(model),
             temperature: 0.2,
-            max_tokens: 180,
+            // About 45 tokens per row; a cut-off answer is not valid JSON and fails the whole chunk
+            max_tokens: 100 + chunk.length * 60,
             messages: [
               {
                 role: 'system',
