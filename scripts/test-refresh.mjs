@@ -192,3 +192,57 @@ test('archive dropping mid-scan and staying down leaves the published data alone
   assert.equal((await refresh()).status, 500);
   assert.deepEqual(blob.published, good);
 });
+
+// Volatile fields differ between any two runs
+function stable(published) {
+  const copy = structuredClone(published);
+  delete copy.network_health;
+  return copy;
+}
+
+test('wallets are paged at most 8 at a time and the output does not depend on order', async () => {
+  const good = await publishGoodData();
+  assert.equal(archive.maxInFlight, 8);
+  assert.deepEqual(good.metadata.relay_wallets_discovered_behavior, [ledger.candidates[1]]);
+
+  let calls = 0;
+  archive.onRequest = () => {
+    archive.pageMs = 1 + ((calls++ * 7) % 23);
+  };
+  blob.published = {};
+  await refresh();
+  assert.deepEqual(stable(blob.published), stable(good));
+});
+
+test('candidate paging stops at the lookback cutoff, reward paging does not', async () => {
+  // Candidate history: 10 txs a day, so the 30-day cutoff is on the second page of 200
+  ledger = buildLedger({ candidateTxs: 1600 });
+  archive.accounts = ledger.accounts;
+  await publishGoodData();
+  const pages = (wallet) =>
+    archive.requests.filter((q) => q.command === 'account_tx' && q.account === wallet).length;
+  assert.equal(pages(ledger.candidates[0]), 2);
+  assert.equal(pages(ledger.candidates[1]), 2 + 8); // a match is then read in full as a reward wallet
+  assert.equal(pages(PRIMARY), 3);
+  assert.equal(blob.published.metadata.relay_behavior_matches[0].ptr_tx_count, 151);
+});
+
+test('a dropped socket and rate limiting are retried without losing data', async () => {
+  const good = await publishGoodData();
+  for (const verdict of ['drop', 'slowDown']) {
+    let pages = 0;
+    archive.onRequest = (query) => (query.command === 'account_tx' && ++pages === 9 ? verdict : undefined);
+    blob.published = {};
+    assert.equal((await refresh()).body.success, true);
+    assert.deepEqual(stable(blob.published), stable(good));
+  }
+});
+
+test('one wallet failing fails the refresh and leaves the published data alone', async () => {
+  const good = await publishGoodData();
+  archive.onRequest = (query) => (query.account === ledger.candidates[5] ? 'internal' : undefined);
+  const outcome = await refresh();
+  assert.equal(outcome.status, 500);
+  assert.match(outcome.body.error, new RegExp(ledger.candidates[5]));
+  assert.deepEqual(blob.published, good);
+});

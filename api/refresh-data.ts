@@ -9,6 +9,7 @@ import { put } from '@vercel/blob';
 import {
   Client,
   RippledError,
+  TimeoutError,
   type AccountTxResponse,
   type TransactionMetadata,
 } from 'xrpl';
@@ -38,8 +39,12 @@ const NETWORK_DATA_URL = process.env.PFT_NETWORK_DATA_URL || DEFAULT_NETWORK_DAT
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Truncated-history guard (see findHistoryLoss)
 const ACCOUNT_TX_FETCH_LIMIT = 5000;
+// Wallets paged at the same time, and waits before retrying a dropped or rate-limited request
+const ACCOUNT_TX_CONCURRENCY = 8;
+const REQUEST_RETRY_DELAYS_MS = [500, 1000, 2000];
+
+// Truncated-history guard (see findHistoryLoss)
 const HISTORY_LOSS_TOLERANCE_TXS = 5;
 const HISTORY_LOSS_HOLD_MS = DAY_MS;
 const RESET_LEDGER_ROLLBACK = 1000;
@@ -1485,14 +1490,59 @@ function isRippledError(error: unknown, codes: string[]): boolean {
   return code !== undefined && codes.includes(code);
 }
 
+// Rate limits and dropped sockets pass (xrpl.js reconnects by itself); other errors do not.
+// Timeouts are not retried: each one already took 20 of the 60 seconds available.
+function isTransientError(error: unknown): boolean {
+  if (error instanceof RippledError) return isRippledError(error, ['slowDown', 'tooBusy']);
+  return !(error instanceof TimeoutError);
+}
+
+async function withRetry<T>(send: () => Promise<T>): Promise<T> {
+  for (const delayMs of REQUEST_RETRY_DELAYS_MS) {
+    try {
+      return await send();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return send();
+}
+
+// Map with at most `limit` calls running, results in input order. The first failure
+// rejects and stops new calls from starting.
+async function mapWithLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await fn(items[index]);
+      } catch (error) {
+        next = items.length;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 // Fetch PFT balance (native currency on this XRPL fork)
 async function fetchAccountBalance(client: Client, address: string): Promise<number> {
   try {
-    const response = await client.request({
-      command: 'account_info',
-      account: address,
-      ledger_index: 'validated',
-    });
+    const response = await withRetry(() =>
+      client.request({
+        command: 'account_info',
+        account: address,
+        ledger_index: 'validated',
+      })
+    );
 
     // Balance is in drops (1 PFT = 1,000,000 drops)
     const balanceDrops = response.result.account_data.Balance;
@@ -1504,11 +1554,13 @@ async function fetchAccountBalance(client: Client, address: string): Promise<num
   }
 }
 
-// Fetch all transactions for an account
+// Fetch all transactions for an account, newest first. With stopBefore (ripple time),
+// stop once a page reaches older transactions: only for callers that ignore those.
 async function fetchAllAccountTx(
   client: Client,
   account: string,
-  maxTxs: number = ACCOUNT_TX_FETCH_LIMIT
+  maxTxs: number = ACCOUNT_TX_FETCH_LIMIT,
+  stopBefore: number = 0
 ): Promise<TxWrapper[]> {
   const allTxs: TxWrapper[] = [];
   let marker: unknown = undefined;
@@ -1531,7 +1583,10 @@ async function fetchAllAccountTx(
       request.marker = marker;
     }
 
-    const response = (await client.request(request)) as AccountTxResponse;
+    const response = (await withRetry(() => client.request(request)).catch((error) => {
+      const reason = error instanceof RippledError ? error.message : error?.name;
+      throw new Error(`account_tx failed for ${account}: ${reason}`, { cause: error });
+    })) as AccountTxResponse;
     const txs = response.result.transactions || [];
 
     if (txs.length === 0) {
@@ -1542,6 +1597,11 @@ async function fetchAllAccountTx(
     marker = response.result.marker;
 
     if (!marker) {
+      break;
+    }
+
+    const oldestDate = getTxData(txs[txs.length - 1] as TxWrapper)?.date;
+    if (oldestDate && oldestDate < stopBefore) {
       break;
     }
   }
@@ -1649,8 +1709,12 @@ async function discoverBehaviorRelayWallets(
 
   const matches: RelayBehaviorMatch[] = [];
 
-  for (const address of candidates) {
-    const txs = await fetchAllAccountTx(client, address, RELAY_BEHAVIOR_TX_FETCH_LIMIT);
+  const candidateTxs = await mapWithLimit(candidates, ACCOUNT_TX_CONCURRENCY, (address) =>
+    fetchAllAccountTx(client, address, RELAY_BEHAVIOR_TX_FETCH_LIMIT, cutoffRipple)
+  );
+
+  for (const [index, address] of candidates.entries()) {
+    const txs = candidateTxs[index];
     let ptrTxCount = 0;
     let totalPft = 0;
     let lastPtrRipple = 0;
@@ -2327,8 +2391,8 @@ export default async function handler(request: VercelRequest, response: VercelRe
     );
     
     // Fetch reward transactions from ALL reward addresses (primary + discovered relays)
-    const rewardTxArrays = await Promise.all(
-      allRewardAddresses.map((addr) => fetchAllAccountTx(client!, addr))
+    const rewardTxArrays = await mapWithLimit(allRewardAddresses, ACCOUNT_TX_CONCURRENCY, (addr) =>
+      fetchAllAccountTx(client!, addr)
     );
     const rewardTxs = rewardTxArrays.flat();
 
