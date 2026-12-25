@@ -231,6 +231,14 @@ interface DevContributionEvent {
   is_postfiatorg_repo: boolean;
 }
 
+// Shown when there is no LLM summary. Failed summaries used to be stored as this text but
+// flagged as LLM output, so a flagged summary with this text still needs summarising.
+function fallbackSummary(event: DevContributionEvent): string {
+  return event.type === 'merged_pr'
+    ? `Merged PR in ${event.repo_name} by ${event.actor_login}.`
+    : `Commit by ${event.actor_login} in ${event.repo_name}.`;
+}
+
 function normalizeLlmSummaryFlag(value: unknown): boolean {
   return value === true || value === false ? value : false;
 }
@@ -716,7 +724,8 @@ async function openaiSummarizeBatch(events: DevContributionEvent[]): Promise<Rec
           body: JSON.stringify({
             model: formatSafeModelName(model),
             temperature: 0.2,
-            max_tokens: 180,
+            // About 45 tokens per row; a cut-off answer is not valid JSON and fails the whole chunk
+            max_tokens: 100 + chunk.length * 60,
             messages: [
               {
                 role: 'system',
@@ -774,17 +783,15 @@ async function openaiSummarizeBatch(events: DevContributionEvent[]): Promise<Rec
         if (mappedInChunk === 0) {
           throw new Error('OpenAI summary mapping resolved to zero events');
         }
+        attemptError = null;
         break;
       } catch (error) {
         attemptError = error instanceof Error ? error.message : String(error);
       }
     }
     if (attemptError) {
-      for (const event of chunk) {
-        summaries[event.id] = event.type === 'merged_pr'
-          ? `Merged PR in ${event.repo_name} by ${event.actor_login}.`
-          : `Commit by ${event.actor_login} in ${event.repo_name}.`;
-      }
+      // Left out of the result, so these events stay unsummarised and are retried next run
+      console.warn(`openai summarize failed for ${chunk.length} events: ${attemptError}`);
     }
   }
 
@@ -1247,12 +1254,10 @@ async function collectDevContributionFeed(): Promise<{
   const priorEvents = (historical.events || []).filter((event) =>
     parseDateMs(event.occurred_at) >= keepThresholdTs
   );
-  const knownSummaries = new Map<string, string>();
-  const knownSummaryGenerated = new Map<string, boolean>();
+  const llmSummarized = new Map<string, DevContributionEvent>();
   for (const cached of priorEvents) {
-    if (cached?.id && typeof cached.summary === 'string' && cached.summary.length) {
-      knownSummaries.set(cached.id, cached.summary);
-      knownSummaryGenerated.set(cached.id, normalizeLlmSummaryFlag(cached.summary_is_llm_generated));
+    if (cached.summary_is_llm_generated && cached.summary && cached.summary !== fallbackSummary(cached)) {
+      llmSummarized.set(cached.id, cached);
     }
   }
 
@@ -1262,78 +1267,43 @@ async function collectDevContributionFeed(): Promise<{
     .filter((value) => value.github_login !== 'unknown')
     .sort((a, b) => (a.github_login > b.github_login ? 1 : -1));
 
+  // Reuse stored LLM summaries; summarise events that are new, retitled or failed before
   const eventsNeedingSummary: DevContributionEvent[] = [];
   for (const event of eventsWindow) {
-    const existingSummary = knownSummaries.get(event.id);
-    if (!existingSummary || existingSummary === event.summary || existingSummary === event.title) {
-      eventsNeedingSummary.push(event);
-    }
-    if (existingSummary) {
-      event.summary = existingSummary;
-      event.summary_is_llm_generated = knownSummaryGenerated.get(event.id) ?? false;
-    } else if (!event.summary) {
-      event.summary = event.title;
+    const cached = llmSummarized.get(event.id);
+    if (cached && cached.title === event.title) {
+      event.summary = cached.summary;
+      event.summary_is_llm_generated = true;
+    } else {
+      event.summary = event.summary || event.title;
       event.summary_is_llm_generated = false;
+      eventsNeedingSummary.push(event);
     }
   }
 
   let totalRunCost = 0;
-  const canSummarizeWithOpenAI =
-    eventsNeedingSummary.length > 0 && hasUsableOpenAIKey();
-  if (canSummarizeWithOpenAI) {
-    try {
-      const summaryMap = await openaiSummarizeBatch(eventsNeedingSummary.slice(0, 20));
-      eventsNeedingSummary.forEach((event) => {
-        const mapped = summaryMap[event.id];
-        if (mapped) {
-          event.summary = mapped;
-          knownSummaries.set(event.id, mapped);
-          event.summary_is_llm_generated = true;
-          knownSummaryGenerated.set(event.id, true);
-        }
-      });
-      const estimatedInput = eventsNeedingSummary.slice(0, 20).reduce(
-        (sum, event) =>
-          sum + estimateTextTokens(`commit ${event.repo_full_name} ${event.title} ${event.actor_login}`),
-        0
-      );
-      const estimatedOutput = eventsNeedingSummary.slice(0, 20).reduce(
-        (sum) => sum + 16,
-        0
-      );
-      const model = formatSafeModelName(DEV_ACTIVITY_SUMMARY_FALLBACK_MODELS[0]);
-      totalRunCost = estimateSummaryCostUsd(estimatedInput, estimatedOutput, model);
-    } catch (error) {
-      if (process.env.NODE_ENV !== 'production') {
-        console.warn('openai summarize failed', error);
-      }
-      for (const event of eventsNeedingSummary) {
-        event.summary = event.type === 'merged_pr'
-          ? `Merged PR in ${event.repo_name} by ${event.actor_login}.`
-          : `Commit in ${event.repo_name} by ${event.actor_login}.`;
-        knownSummaries.set(event.id, event.summary);
-        event.summary_is_llm_generated = false;
-        knownSummaryGenerated.set(event.id, false);
-      }
-      failures.push(`openai summarize failed: ${error instanceof Error ? error.message : String(error)}`);
+  if (eventsNeedingSummary.length > 0 && hasUsableOpenAIKey()) {
+    const batch = eventsNeedingSummary.slice(0, 20);
+    const summaryMap = await openaiSummarizeBatch(batch);
+    for (const event of batch) {
+      const mapped = summaryMap[event.id];
+      event.summary = mapped || fallbackSummary(event);
+      event.summary_is_llm_generated = Boolean(mapped);
     }
-  } else if (eventsNeedingSummary.length > 0 && !hasUsableOpenAIKey()) {
+    const missing = batch.filter((event) => !event.summary_is_llm_generated).length;
+    if (missing > 0) {
+      failures.push(`openai summarize failed for ${missing} of ${batch.length} events`);
+    }
+    const estimatedInput = batch.reduce(
+      (sum, event) =>
+        sum + estimateTextTokens(`commit ${event.repo_full_name} ${event.title} ${event.actor_login}`),
+      0
+    );
+    const estimatedOutput = batch.length * 16;
+    const model = formatSafeModelName(DEV_ACTIVITY_SUMMARY_FALLBACK_MODELS[0]);
+    totalRunCost = estimateSummaryCostUsd(estimatedInput, estimatedOutput, model);
+  } else if (eventsNeedingSummary.length > 0) {
     failures.push('openai summarize skipped: missing or invalid OPENAI_API_KEY');
-    for (const event of eventsWindow) {
-      event.summary = event.summary || (event.type === 'merged_pr'
-        ? `Merged PR in ${event.repo_name} by ${event.actor_login}.`
-        : `Commit in ${event.repo_name} by ${event.actor_login}.`);
-      event.summary_is_llm_generated = false;
-      knownSummaryGenerated.set(event.id, false);
-    }
-  } else {
-    for (const event of eventsWindow) {
-      event.summary = event.summary || (event.type === 'merged_pr'
-        ? `Merged PR in ${event.repo_name} by ${event.actor_login}.`
-        : `Commit in ${event.repo_name} by ${event.actor_login}.`);
-      event.summary_is_llm_generated = false;
-      knownSummaryGenerated.set(event.id, false);
-    }
   }
 
   const sorted = limitAndSortEvents(eventsWindow);

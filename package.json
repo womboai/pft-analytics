@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test:refresh": "node --test scripts/test-refresh.mjs",
     "monitor:reset": "node scripts/reset_monitor.mjs",
-    "monitor:reset:once": "node scripts/reset_monitor.mjs --once"
+    "monitor:reset:once": "node scripts/reset_monitor.mjs --once",
+    "test:summaries": "node --test scripts/test-dev-summaries.mjs"
   },
   "dependencies": {
     "@vercel/blob": "^2.0.1",
